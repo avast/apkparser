@@ -160,10 +160,6 @@ func ParseResourceTableWithConfig(r io.Reader, config *ParseConfig) (*ResourceTa
 		lm := &io.LimitedReader{R: r, N: int64(len) - chunkHeaderSize}
 
 		switch id {
-		case chunkStringTable:
-			if res.mainStrings.isEmpty() {
-				res.mainStrings, err = parseStringTable(lm, res.stringBudget)
-			}
 		case chunkTablePackage:
 			if packageCurrent >= packagesCnt {
 				return nil, fmt.Errorf("Chunk: 0x%08x: Too many package chunks", id)
@@ -171,6 +167,15 @@ func ParseResourceTableWithConfig(r io.Reader, config *ParseConfig) (*ResourceTa
 
 			err = res.parsePackage(lm, hdrLen)
 			packageCurrent++
+		case chunkStringTable:
+			if res.mainStrings.isEmpty() {
+				res.mainStrings, err = parseStringTable(lm, res.stringBudget)
+				break
+			}
+			// Android keeps the first pool and ignores the rest ("Multiple string
+			// chunks found in resource table").
+			// 5ca652b94adf3d4b1537429195ac3ff233738272ccd79d2bb1608c092e60cf6b
+			fallthrough
 		default:
 			// Ignore unknown chunks, 075909870a3d16a194e084fbe7a98d2da07c8317fcbfe1f25e5478e585be1954
 			_, err = io.CopyN(ioutil.Discard, lm, lm.N)
