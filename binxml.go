@@ -75,6 +75,7 @@ func ParseXmlWithConfig(r io.Reader, enc ManifestEncoder, resources *ResourceTab
 
 	var len uint32
 	var lastId uint16
+	var inBody bool
 	for pos := int64(0); pos < dataLen; pos += int64(len) {
 		// 0a2af002123b48cc23045f6c78eda1f327df7abe0a777cdf19f9e7b1ca7a7f29
 		// Appended junk, Android parsing code has the same `if`
@@ -102,18 +103,23 @@ func ParseXmlWithConfig(r io.Reader, enc ManifestEncoder, resources *ResourceTab
 
 		lm := &io.LimitedReader{R: r, N: int64(len) - chunkHeaderSize}
 
-		switch id {
-		case chunkStringTable:
+		// Android's ResXMLTree::setTo scans the chunks before the document body:
+		// the string pool and the resource map are read there (a later one
+		// replaces an earlier one), types outside the XML node range are skipped,
+		// and the first chunk inside the range starts the body. In the body,
+		// ResXMLParser::nextNode handles only the five node types and skips
+		// everything else, string pools and resource maps included. Obfuscators
+		// pad manifests with such chunks, e.g. 0x7fbc or 0x9999.
+		// A9842ACCCE9D21549479EEB84F5E2033DA5E479EE1E183D48445BC99324ED983
+		// 1eff179939e3208ba28e6aa1d7ad0cf181f1d73ac2c2be608185bfd86688c0f2
+		// e38a11e0dd85833c99568da9dcf035974b7a8e36443184284240b00a0471f4a4
+		switch {
+		case !inBody && id == chunkStringTable:
 			x.strings, err = parseStringTable(lm, x.stringBudget)
-		case chunkResourceIds:
+		case !inBody && id == chunkResourceIds:
 			err = x.parseResourceIds(lm)
-		default:
-			if (id & chunkMaskXml) == 0 {
-				// Android ignores it
-				// A9842ACCCE9D21549479EEB84F5E2033DA5E479EE1E183D48445BC99324ED983
-				//err = fmt.Errorf("Unknown chunk id 0x%x %d", id, len)
-				break
-			}
+		case id >= chunkXmlNsStart && id <= chunkXmlLastChunk:
+			inBody = true
 
 			// skip line number and unknown 0xFFFFFFFF
 			if _, err = io.CopyN(ioutil.Discard, lm, int64(headerLen)-8); err != nil {
@@ -131,10 +137,6 @@ func ParseXmlWithConfig(r io.Reader, enc ManifestEncoder, resources *ResourceTab
 				err = x.parseTagEnd(lm)
 			case chunkXmlText:
 				err = x.parseText(lm)
-			case chunkXmlLastChunk: // unimplemented
-			case chunkXmlResourceMap: // unimplemented
-			default:
-				err = fmt.Errorf("Unknown chunk id 0x%x", id)
 			}
 		}
 
@@ -157,6 +159,7 @@ func (x *binxmlParseInfo) parseResourceIds(r *io.LimitedReader) error {
 		return fmt.Errorf("Invalid chunk size!")
 	}
 
+	x.resourceIds = x.resourceIds[:0]
 	count := uint32(r.N / 4)
 	var id uint32
 	for i := uint32(0); i < count; i++ {
