@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/ioutil"
 	"math"
+	"sort"
 	"strings"
 	"unicode/utf16"
 )
@@ -512,14 +513,14 @@ func (x *ResourceTable) getEntryConfigs(group *packageGroup, typeId, entry uint3
 	var entries []*ResourceEntry
 	for _, typ := range typeList {
 		for _, thisType := range typ.Configs {
-			r := bytes.NewReader(thisType.chunkData)
-			thisOffset, ok, err := resourceEntryOffset(r, thisType, entry)
+			thisOffset, ok, err := resourceEntryOffset(thisType, entry)
 			if err != nil {
 				return nil, err
 			}
 			if !ok {
 				continue
 			}
+			r := bytes.NewReader(thisType.chunkData)
 
 			offset := thisType.entriesStart + thisOffset
 
@@ -551,42 +552,34 @@ exit:
 	return entries, lastErr
 }
 
-func resourceEntryOffset(r io.ReadSeeker, typ *resourceType, entry uint32) (uint32, bool, error) {
+func resourceEntryOffset(typ *resourceType, entry uint32) (uint32, bool, error) {
+	data := typ.chunkData
 	if typ.flags&tableTypeFlagSparse == 0 {
 		if entry >= typ.entryCount {
 			return 0, false, nil
 		}
-		if _, err := r.Seek(int64(typ.indexesStart+entry*4), io.SeekStart); err != nil {
-			return 0, false, err
+		pos := uint64(typ.indexesStart) + uint64(entry)*4
+		if pos+4 > uint64(len(data)) {
+			return 0, false, fmt.Errorf("Failed to read this type offset: %w", io.ErrUnexpectedEOF)
 		}
-
-		var offset uint32
-		if err := binary.Read(r, binary.LittleEndian, &offset); err != nil {
-			return 0, false, fmt.Errorf("Failed to read this type offset: %s", err.Error())
-		}
+		offset := binary.LittleEndian.Uint32(data[pos:])
 		if offset == math.MaxUint32 {
 			return 0, false, nil
 		}
 		return offset, true, nil
 	}
 
-	if _, err := r.Seek(int64(typ.indexesStart), io.SeekStart); err != nil {
-		return 0, false, err
+	start := uint64(typ.indexesStart)
+	if start+uint64(typ.entryCount)*4 > uint64(len(data)) {
+		return 0, false, fmt.Errorf("Failed to read sparse type index: %w", io.ErrUnexpectedEOF)
 	}
-	for i := uint32(0); i < typ.entryCount; i++ {
-		var index, offset uint16
-		if err := binary.Read(r, binary.LittleEndian, &index); err != nil {
-			return 0, false, fmt.Errorf("Failed to read sparse type index: %s", err.Error())
-		}
-		if err := binary.Read(r, binary.LittleEndian, &offset); err != nil {
-			return 0, false, fmt.Errorf("Failed to read sparse type offset: %s", err.Error())
-		}
-		if uint32(index) == entry {
-			return uint32(offset) * 4, true, nil
-		}
-		if uint32(index) > entry {
-			break
-		}
+	sparse := data[start:]
+	n := int(typ.entryCount)
+	i := sort.Search(n, func(i int) bool {
+		return uint32(binary.LittleEndian.Uint16(sparse[i*4:])) >= entry
+	})
+	if i < n && uint32(binary.LittleEndian.Uint16(sparse[i*4:])) == entry {
+		return uint32(binary.LittleEndian.Uint16(sparse[i*4+2:])) * 4, true, nil
 	}
 	return 0, false, nil
 }
