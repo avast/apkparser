@@ -65,7 +65,10 @@ const (
 	tableEntryPublic  = 0x0002
 	tableEntryWeak    = 0x0004
 
-	tableTypeFlagSparse = 0x01
+	tableTypeFlagSparse   = 0x01
+	tableTypeFlagOffset16 = 0x02
+
+	tableEntryCompact = 0x0008
 )
 
 // Describes one resource entry, for example @drawable/icon in the original XML, in one particular config option.
@@ -563,6 +566,18 @@ func resourceEntryOffset(typ *resourceType, entry uint32) (uint32, bool, error) 
 		if entry >= typ.entryCount {
 			return 0, false, nil
 		}
+		if typ.flags&tableTypeFlagOffset16 != 0 {
+			pos := uint64(typ.indexesStart) + uint64(entry)*2
+			if pos+2 > uint64(len(data)) {
+				return 0, false, fmt.Errorf("Failed to read this type offset: %w", io.ErrUnexpectedEOF)
+			}
+			offset := binary.LittleEndian.Uint16(data[pos:])
+			if offset == math.MaxUint16 {
+				return 0, false, nil
+			}
+			return uint32(offset) * 4, true, nil
+		}
+
 		pos := uint64(typ.indexesStart) + uint64(entry)*4
 		if pos+4 > uint64(len(data)) {
 			return 0, false, fmt.Errorf("Failed to read this type offset: %w", io.ErrUnexpectedEOF)
@@ -613,31 +628,41 @@ func (x *ResourceTable) parseEntry(r io.Reader, pkg *resourcePackage, typeId uin
 		return nil, fmt.Errorf("Invalid typeString: %s", err.Error())
 	}
 
+	compact := res.flags&tableEntryCompact != 0
+	if compact {
+		// Compact entry: {uint16 key; uint16 flags; uint32 data}, the value type is in the high byte of flags.
+		res.value.dataType = AttrType(res.flags >> 8)
+		res.value.data = keyIndex
+		keyIndex, res.size = uint32(res.size), 8
+	}
+
 	res.Key, err = pkg.keyStrings.get(keyIndex)
 	if err != nil {
 		return nil, fmt.Errorf("Invalid keyString: %s", err.Error())
 	}
 
 	if !res.IsComplex() {
-		var size uint16
-		if err := binary.Read(r, binary.LittleEndian, &size); err != nil {
-			return nil, fmt.Errorf("Failed to read entry value size: %s", err.Error())
-		}
+		if !compact {
+			var size uint16
+			if err := binary.Read(r, binary.LittleEndian, &size); err != nil {
+				return nil, fmt.Errorf("Failed to read entry value size: %s", err.Error())
+			}
 
-		if size < 8 {
-			return nil, fmt.Errorf("Invalid Res_value size: %d!", size)
-		}
+			if size < 8 {
+				return nil, fmt.Errorf("Invalid Res_value size: %d!", size)
+			}
 
-		if _, err := io.CopyN(ioutil.Discard, r, 1); err != nil {
-			return nil, fmt.Errorf("Failed to read entry value res0: %s", err.Error())
-		}
+			if _, err := io.CopyN(ioutil.Discard, r, 1); err != nil {
+				return nil, fmt.Errorf("Failed to read entry value res0: %s", err.Error())
+			}
 
-		if err := binary.Read(r, binary.LittleEndian, &res.value.dataType); err != nil {
-			return nil, fmt.Errorf("Failed to read entry value data type: %s", err.Error())
-		}
+			if err := binary.Read(r, binary.LittleEndian, &res.value.dataType); err != nil {
+				return nil, fmt.Errorf("Failed to read entry value data type: %s", err.Error())
+			}
 
-		if err := binary.Read(r, binary.LittleEndian, &res.value.data); err != nil {
-			return nil, fmt.Errorf("Failed to read entry value data: %s", err.Error())
+			if err := binary.Read(r, binary.LittleEndian, &res.value.data); err != nil {
+				return nil, fmt.Errorf("Failed to read entry value data: %s", err.Error())
+			}
 		}
 
 		res.value.globalStringTable = &x.mainStrings
@@ -650,10 +675,11 @@ func (x *ResourceTable) parseEntry(r io.Reader, pkg *resourcePackage, typeId uin
 }
 
 // Returns true if the resource entry is complex (for example arrays, string plural arrays...).
+// Compact entries always hold a simple inline value, so they are never complex.
 //
 // Complex ResourceEntries are not yet supported.
 func (e *ResourceEntry) IsComplex() bool {
-	return (e.flags & tableEntryComplex) != 0
+	return (e.flags&tableEntryComplex) != 0 && (e.flags&tableEntryCompact) == 0
 }
 
 // Returns the resource value handle
