@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/ioutil"
 	"math"
+	"sort"
 	"strings"
 	"unicode/utf16"
 )
@@ -54,6 +55,7 @@ type resourceType struct {
 	entryCount   uint32
 	entriesStart uint32
 	indexesStart uint32
+	flags        uint8
 
 	// ResTable_config config;
 }
@@ -62,6 +64,8 @@ const (
 	tableEntryComplex = 0x0001
 	tableEntryPublic  = 0x0002
 	tableEntryWeak    = 0x0004
+
+	tableTypeFlagSparse = 0x01
 )
 
 // Describes one resource entry, for example @drawable/icon in the original XML, in one particular config option.
@@ -374,9 +378,9 @@ func (x *ResourceTable) parseTypeSpec(r *io.LimitedReader, pkg *resourcePackage,
 
 func (x *ResourceTable) parseType(r io.Reader, pkg *resourcePackage, group *packageGroup, chunkData []byte, hdrLen uint16) error {
 	vals := struct {
-		Id   uint8
-		Res0 uint8
-		Res1 uint16
+		Id    uint8
+		Flags uint8
+		Res1  uint16
 
 		EntryCount   uint32
 		EntriesStart uint32
@@ -404,6 +408,7 @@ func (x *ResourceTable) parseType(r io.Reader, pkg *resourcePackage, group *pack
 			entryCount:   vals.EntryCount,
 			entriesStart: vals.EntriesStart,
 			indexesStart: uint32(hdrLen),
+			flags:        vals.Flags,
 		})
 	}
 	return nil
@@ -513,23 +518,14 @@ func (x *ResourceTable) getEntryConfigs(group *packageGroup, typeId, entry uint3
 	var entries []*ResourceEntry
 	for _, typ := range typeList {
 		for _, thisType := range typ.Configs {
-			if entry >= thisType.entryCount {
-				continue
-			}
-
-			r := bytes.NewReader(thisType.chunkData)
-			if _, err := r.Seek(int64(thisType.indexesStart+entry*4), io.SeekStart); err != nil {
+			thisOffset, ok, err := resourceEntryOffset(thisType, entry)
+			if err != nil {
 				return nil, err
 			}
-
-			var thisOffset uint32
-			if err := binary.Read(r, binary.LittleEndian, &thisOffset); err != nil {
-				return nil, fmt.Errorf("Failed to read this type offset: %s", err.Error())
-			}
-
-			if thisOffset == math.MaxUint32 {
+			if !ok {
 				continue
 			}
+			r := bytes.NewReader(thisType.chunkData)
 
 			offset := thisType.entriesStart + thisOffset
 
@@ -559,6 +555,38 @@ func (x *ResourceTable) getEntryConfigs(group *packageGroup, typeId, entry uint3
 	}
 exit:
 	return entries, lastErr
+}
+
+func resourceEntryOffset(typ *resourceType, entry uint32) (uint32, bool, error) {
+	data := typ.chunkData
+	if typ.flags&tableTypeFlagSparse == 0 {
+		if entry >= typ.entryCount {
+			return 0, false, nil
+		}
+		pos := uint64(typ.indexesStart) + uint64(entry)*4
+		if pos+4 > uint64(len(data)) {
+			return 0, false, fmt.Errorf("Failed to read this type offset: %w", io.ErrUnexpectedEOF)
+		}
+		offset := binary.LittleEndian.Uint32(data[pos:])
+		if offset == math.MaxUint32 {
+			return 0, false, nil
+		}
+		return offset, true, nil
+	}
+
+	start := uint64(typ.indexesStart)
+	if start+uint64(typ.entryCount)*4 > uint64(len(data)) {
+		return 0, false, fmt.Errorf("Failed to read sparse type index: %w", io.ErrUnexpectedEOF)
+	}
+	sparse := data[start:]
+	n := int(typ.entryCount)
+	i := sort.Search(n, func(i int) bool {
+		return uint32(binary.LittleEndian.Uint16(sparse[i*4:])) >= entry
+	})
+	if i < n && uint32(binary.LittleEndian.Uint16(sparse[i*4:])) == entry {
+		return uint32(binary.LittleEndian.Uint16(sparse[i*4+2:])) * 4, true, nil
+	}
+	return 0, false, nil
 }
 
 func (x *ResourceTable) parseEntry(r io.Reader, pkg *resourcePackage, typeId uint32) (*ResourceEntry, error) {
