@@ -72,6 +72,39 @@ func TestGetEntryConfigsSparseType(t *testing.T) {
 			missing:    []uint32{3},
 			wantErr:    "Failed to read this type offset",
 		},
+		{
+			name:       "sparse takes precedence over offset16",
+			flags:      tableTypeFlagSparse | tableTypeFlagOffset16,
+			entryCount: 2,
+			indexes:    leBytes(t, []uint16{1, 0, 3, 4}),
+			want:       map[uint32]string{1: "first.xml", 3: "second.xml"},
+			missing:    []uint32{0, 2, 4},
+		},
+		{
+			name:       "offset16",
+			flags:      tableTypeFlagOffset16,
+			entryCount: 4,
+			indexes:    leBytes(t, []uint16{0, math.MaxUint16, testEntryLen / 4, math.MaxUint16}),
+			want:       map[uint32]string{0: "first.xml", 2: "second.xml"},
+			missing:    []uint32{1, 3, 4},
+		},
+		{
+			name:       "offset16 last slot ends exactly at the end of the chunk",
+			flags:      tableTypeFlagOffset16,
+			entryCount: 2,
+			indexes:    leBytes(t, []uint16{math.MaxUint16, math.MaxUint16}),
+			noEntries:  true,
+			missing:    []uint32{0, 1, 2},
+		},
+		{
+			name:       "offset16 entry slot only partly inside the chunk",
+			flags:      tableTypeFlagOffset16,
+			entryCount: 5,
+			indexes:    append(leBytes(t, []uint16{0, math.MaxUint16, testEntryLen / 4, math.MaxUint16}), 0),
+			noEntries:  true,
+			missing:    []uint32{4},
+			wantErr:    "Failed to read this type offset",
+		},
 	}
 
 	for _, tc := range tests {
@@ -127,14 +160,72 @@ func TestGetEntryConfigsSparseType(t *testing.T) {
 	}
 }
 
+func TestGetEntryConfigsCompactEntries(t *testing.T) {
+	table := &ResourceTable{
+		mainStrings: stringTable{strings: []string{"zero", "one"}},
+	}
+	pkg := &resourcePackage{
+		Name:        "com.example",
+		typeStrings: stringTable{strings: []string{"string"}},
+		keyStrings:  stringTable{strings: []string{"first", "second", "third"}},
+	}
+	group := &packageGroup{
+		types: map[uint8][]resourceTypeSpec{1: {{Id: 1, Package: pkg}}},
+	}
+
+	var entries bytes.Buffer
+	writeCompactTestEntry(t, &entries, 0, tableEntryCompact|uint16(AttrTypeString)<<8, 1)
+	writeCompactTestEntry(t, &entries, 1, tableEntryCompact|tableEntryComplex|uint16(AttrTypeIntDec)<<8, 42)
+	writeTestResourceEntry(t, &entries, 2, 0)
+	// OFFSET16 type, which aapt2 emits alongside compact entries; offsets in units of 4 bytes.
+	chunk := typeChunkEntries(t, tableTypeFlagOffset16, 3, leBytes(t, []uint16{0, 2, 4, 0}), entries.Bytes())
+	if err := table.parseType(bytes.NewReader(chunk[8:]), pkg, group, chunk, testTypeHeaderLen); err != nil {
+		t.Fatalf("parseType: %v", err)
+	}
+
+	tests := []struct {
+		entry uint32
+		key   string
+		typ   AttrType
+		str   string
+	}{
+		{0, "first", AttrTypeString, "one"},
+		{1, "second", AttrTypeIntDec, "42"}, // complex bit set, but compact wins
+		{2, "third", AttrTypeString, "zero"},
+	}
+	for _, tc := range tests {
+		got, err := table.getEntryConfigs(group, 0, tc.entry, 1)
+		if err != nil {
+			t.Fatalf("entry %d: %v", tc.entry, err)
+		}
+		e := got[0]
+		if e.Key != tc.key || e.GetValue().Type() != tc.typ || e.size != 8 || e.IsComplex() {
+			t.Errorf("entry %d: key=%q type=%v size=%d complex=%v", tc.entry, e.Key, e.GetValue().Type(), e.size, e.IsComplex())
+		}
+		if s, err := e.GetValue().String(); err != nil || s != tc.str {
+			t.Errorf("entry %d: value %q, %v; want %q", tc.entry, s, err, tc.str)
+		}
+	}
+}
+
 // typeChunk builds a whole ResTable_type chunk followed by two resource entries
 // (key/string index 0 and 1). The index table starts right after the header and
 // entriesStart points just behind it.
 func typeChunk(t *testing.T, flags uint8, entryCount uint32, indexes []byte) []byte {
 	t.Helper()
 
+	var entries bytes.Buffer
+	writeTestResourceEntry(t, &entries, 0, 0)
+	writeTestResourceEntry(t, &entries, 1, 1)
+	return typeChunkEntries(t, flags, entryCount, indexes, entries.Bytes())
+}
+
+// typeChunkEntries is typeChunk with the given entries data instead of the two default entries.
+func typeChunkEntries(t *testing.T, flags uint8, entryCount uint32, indexes, entries []byte) []byte {
+	t.Helper()
+
 	var b bytes.Buffer
-	writeChunkHeader(&b, chunkTableType, testTypeHeaderLen, uint32(testTypeHeaderLen+len(indexes)+2*testEntryLen))
+	writeChunkHeader(&b, chunkTableType, testTypeHeaderLen, uint32(testTypeHeaderLen+len(indexes)+len(entries)))
 	writeValue(t, &b, uint8(1)) // id
 	writeValue(t, &b, flags)
 	writeValue(t, &b, uint16(0)) // res1
@@ -143,9 +234,15 @@ func typeChunk(t *testing.T, flags uint8, entryCount uint32, indexes []byte) []b
 	writeValue(t, &b, uint32(testTypeConfigLen))
 	b.Write(make([]byte, testTypeConfigLen-4))
 	b.Write(indexes)
-	writeTestResourceEntry(t, &b, 0, 0)
-	writeTestResourceEntry(t, &b, 1, 1)
+	b.Write(entries)
 	return b.Bytes()
+}
+
+func writeCompactTestEntry(t *testing.T, b *bytes.Buffer, key, flags uint16, data uint32) {
+	t.Helper()
+	writeValue(t, b, key)
+	writeValue(t, b, flags)
+	writeValue(t, b, data)
 }
 
 // leBytes encodes a slice of fixed-size integers little endian.
