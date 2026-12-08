@@ -13,7 +13,7 @@ jobs:
           - ubuntu-latest
           - windows-latest
         go-version:
-          - "1.22"
+          - "1.25"
           - "stable"
     runs-on: ${{matrix.os}}
     steps:
