@@ -15,6 +15,8 @@ import (
 
 var ErrUnknownResourceDataType = errors.New("Unknown resource data type")
 
+var errNoEntryFound = errors.New("No entry found.")
+
 // Contains parsed resources.arsc file.
 type ResourceTable struct {
 	mainStrings   stringTable
@@ -459,6 +461,65 @@ func (x *ResourceTable) GetResourceEntryEx(resId uint32, config ResourceConfigOp
 	return x.getEntry(group, typ, entryId, config)
 }
 
+// Returns the global string pool. Element i is the string that a resource value of type AttrTypeString
+// with RawData() == i resolves to. The slice is a copy, changing it does not affect the table.
+//
+// Strings are sanitized (NUL bytes and invalid UTF-8 are replaced with U+FFFE). Strings clipped by the
+// ParseConfig string budget end with "<TRUNCATED>" when more than that marker's length of them is kept.
+func (x *ResourceTable) Strings() []string {
+	return append([]string(nil), x.mainStrings.strings...)
+}
+
+// Calls fn for every resource entry of the table, with the entry as GetResourceEntryEx(resId, config) returns it.
+//
+// Packages are visited by ascending package id, then types by ascending type id, then entries by ascending
+// index. Entry indexes past the entry count of the type spec or past 0xFFFF are not visited, as Android
+// rejects them. Packages whose id does not fit a resource id (renumbering past 0xFF) are not visited.
+// Ids that no config of the table defines are skipped. For every other id fn receives exactly what
+// GetResourceEntryEx(resId, config) returns: e is nil when no config yields a parsable entry, or when a
+// config the lookup scans has a malformed index or offset for that id (ConfigFirst stops at the first
+// parsable entry). e can be non-nil together with err when only some of the configs failed to parse.
+//
+// Complex entries (styles, arrays, plurals) are visited but their value is not decoded: IsComplex() is true.
+// config is applied per id exactly as GetResourceEntryEx applies it (ConfigPngIcon follows references like
+// GetIconPng), config qualifiers are not parsed. Package ids are those accepted by GetResourceEntryEx
+// (package id 0 is renumbered starting from 2).
+//
+// Each visited entry index costs one GetResourceEntryEx lookup, which scans every config of its type.
+//
+// The walk stops when fn returns a non-nil error, which ForEachEntry returns unchanged.
+func (x *ResourceTable) ForEachEntry(config ResourceConfigOption, fn func(resId uint32, e *ResourceEntry, err error) error) error {
+	pkgIds := make([]uint32, 0, len(x.packages))
+	for id := range x.packages {
+		pkgIds = append(pkgIds, id)
+	}
+	sort.Slice(pkgIds, func(i, j int) bool { return pkgIds[i] < pkgIds[j] })
+
+	for _, pkgId := range pkgIds {
+		if pkgId > 0xFF {
+			break
+		}
+		group := x.packages[pkgId]
+		for typeId := 1; typeId <= int(group.largestTypeId); typeId++ {
+			count := 0
+			for _, spec := range group.types[uint8(typeId)] {
+				count = max(count, len(spec.Entries))
+			}
+			for entry := range min(count, 0x10000) {
+				resId := pkgId<<24 | uint32(typeId)<<16 | uint32(entry)
+				e, err := x.GetResourceEntryEx(resId, config)
+				if err == errNoEntryFound {
+					continue
+				}
+				if err := fn(resId, e, err); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // Return the biggest last config ending with .png. Falls back to GetResourceEntry() if none found.
 func (x *ResourceTable) GetIconPng(resId uint32) (*ResourceEntry, error) {
 	pkgId := (resId >> 24)
@@ -554,7 +615,10 @@ func (x *ResourceTable) getEntryConfigs(group *packageGroup, typeId, entry uint3
 	}
 
 	if len(entries) == 0 {
-		return nil, fmt.Errorf("No entry found.")
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errNoEntryFound
 	}
 exit:
 	return entries, lastErr
