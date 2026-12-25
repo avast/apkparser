@@ -12,7 +12,7 @@ Documentation on [GoDoc](https://godoc.org/github.com/avast/apkparser)
     go get github.com/avast/apkparser
 
 ## ZipReader
-Because Android can handle even broken ZIP archives, this packages has it's own zip reader,
+Because Android can handle even broken ZIP archives, this package has its own zip reader,
 based on archive/zip.
 
 ## axml2xml

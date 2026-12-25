@@ -47,7 +47,7 @@ func ParseApk(path string, encoder ManifestEncoder) (zipErr, resourcesErr, manif
 	return ParseApkReader(f, encoder)
 }
 
-// Parse APK's Manifest, including resolving refences to resource values.
+// Parse APK's Manifest, including resolving references to resource values.
 // encoder expects an XML encoder instance, like Encoder from encoding/xml package.
 //
 // zipErr != nil means the APK couldn't be opened. The manifest will be parsed
@@ -63,7 +63,7 @@ func ParseApkReader(r io.ReadSeeker, encoder ManifestEncoder) (zipErr, resources
 	return
 }
 
-// Parse APK's Manifest, including resolving refences to resource values.
+// Parse APK's Manifest, including resolving references to resource values.
 // encoder expects an XML encoder instance, like Encoder from encoding/xml package.
 //
 // Use this if you already opened the zip with OpenZip or OpenZipReader before.
