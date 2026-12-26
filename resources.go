@@ -799,6 +799,9 @@ func (v *ResourceValue) String() (res string, err error) {
 	switch v.dataType {
 	case AttrTypeNull:
 		res = "null"
+	case AttrTypeIntDec:
+		// Decimal integers are signed 32-bit values, e.g. -1 is stored as 0xffffffff.
+		res = fmt.Sprintf("%d", int32(v.data))
 	case AttrTypeIntHex:
 		res = fmt.Sprintf("0x%x", v.data)
 	case AttrTypeIntBool:

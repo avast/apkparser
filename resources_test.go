@@ -476,3 +476,22 @@ func writeValue(t *testing.T, b *bytes.Buffer, v interface{}) {
 		t.Fatal(err)
 	}
 }
+
+func TestResourceValueStringIntDecIsSigned(t *testing.T) {
+	tests := []struct {
+		data uint32
+		want string
+	}{
+		{0, "0"},
+		{42, "42"},
+		{math.MaxInt32, "2147483647"},
+		{0xFFFFFFFF, "-1"},
+		{0x80000000, "-2147483648"},
+	}
+	for _, tc := range tests {
+		v := &ResourceValue{dataType: AttrTypeIntDec, data: tc.data}
+		if got, err := v.String(); err != nil || got != tc.want {
+			t.Errorf("IntDec 0x%x: got %q, %v; want %q", tc.data, got, err, tc.want)
+		}
+	}
+}
